@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>捏捏手感小样</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fbeee6; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    font: 600 15px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #5a4a52; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .bar { position: fixed; left: 0; right: 0; display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap;
+    padding: 10px 12px; pointer-events: none; }
+  .top { top: env(safe-area-inset-top, 0); }
+  .bottom { bottom: env(safe-area-inset-bottom, 0); flex-direction: column; gap: 4px; font-size: 13px; font-weight: 500; }
+  button { pointer-events: auto; font: inherit; color: inherit; border: 2px solid #5a4a52; background: #fff8f2; border-radius: 999px;
+    padding: 7px 14px; box-shadow: 0 3px 0 #5a4a52; }
+  button.on { background: #ffb7c5; }
+  button:active { transform: translateY(2px); box-shadow: 0 1px 0 #5a4a52; }
+  .sep { width: 10px; }
+  #stats { font-size: 15px; font-weight: 700; }
+  #note { opacity: 0.75; text-align: center; max-width: 34em; line-height: 1.5; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="bar top">
+  <button data-m="water">水感</button>
+  <button data-m="mix">水泥感</button>
+  <button data-m="mud">泥感</button>
+  <span class="sep"></span>
+  <button id="bSound" class="on">声音</button>
+  <button id="bVib" class="on">震动</button>
+</div>
+<div class="bar bottom">
+  <div id="stats">捏了 0 次 · 0 秒</div>
+  <div id="note"></div>
+</div>
+<script>
+(() => {
+  // One squishy toy, to answer one question: does the feel come through a screen?
+  // The body is a ring of points on springs (not a physics engine): a finger dents the side it touches,
+  // the rest bulges to keep the volume, and each material returns to shape at its own speed.
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  const N = 56;
+  const MAT = {
+    water: { name: '水感', k: 300, c: 6.5, couple: 900, body: ['#fff4f7', '#ffc2d1', '#f58aa5'], line: '#b8516e' },   // softest, bounces back at once, jiggles
+    mix:   { name: '水泥感', k: 60, c: 10, couple: 500, body: ['#f7f9ff', '#c5d3f7', '#8fa5e6'], line: '#5568b0' },     // in between
+    mud:   { name: '泥感', k: 13, c: 9, couple: 260, body: ['#fbfff4', '#cfe8b4', '#9cc97a'], line: '#5c8a3e' }          // slow rebound, like dough
+  };
+  let mat = 'water', soundOn = true, vibOn = true;
+  let W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 100;
+  const r = new Float32Array(N), v = new Float32Array(N), target = new Float32Array(N), dented = new Uint8Array(N);
+  const ux = new Float32Array(N), uy = new Float32Array(N);
+  for (let i = 0; i < N; i++) { const a = (i / N) * Math.PI * 2; ux[i] = Math.cos(a); uy[i] = Math.sin(a); }
+  const touches = new Map();          // pointerId -> {x, y}
+  let squeeze = 0, rate = 0, press = 0;
+  let count = 0, heldMs = 0, deepest = 0, lastT = 0;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    cx = W / 2; cy = H * 0.5;
+    const nr = Math.min(W, H) * 0.3;
+    const s = nr / R; R = nr;
+    for (let i = 0; i < N; i++) { r[i] = r[i] ? r[i] * s : R; v[i] *= s; }
+  }
+  addEventListener('resize', resize); resize();
+
+  // ---------------------------------------------------------------- input
+  const pos = e => ({ x: e.clientX - cx, y: e.clientY - cy });
+  cv.addEventListener('pointerdown', e => {
+    cv.setPointerCapture(e.pointerId);
+    touches.set(e.pointerId, pos(e));
+    audioStart();
+    const p = pos(e);
+    if (Math.hypot(p.x, p.y) < R * 1.5) { count++; buzz(12); }
+  });
+  cv.addEventListener('pointermove', e => { if (touches.has(e.pointerId)) touches.set(e.pointerId, pos(e)); });
+  const up = e => {
+    if (!touches.delete(e.pointerId)) return;
+    if (touches.size === 0) {
+      if (deepest > 0.25) { buzz(mat === 'mud' ? 8 : 18); if (mat !== 'mud') boing(deepest); }
+      deepest = 0;
+    }
+  };
+  cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+
+  for (const b of document.querySelectorAll('button[data-m]')) b.addEventListener('click', () => { mat = b.dataset.m; syncUI(); buzz(8); });
+  document.getElementById('bSound').addEventListener('click', () => { soundOn = !soundOn; audioStart(); syncUI(); });
+  document.getElementById('bVib').addEventListener('click', () => { vibOn = !vibOn; syncUI(); buzz(20); });
+  const canVibrate = typeof navigator.vibrate === 'function';
+  function syncUI() {
+    for (const b of document.querySelectorAll('button[data-m]')) b.classList.toggle('on', b.dataset.m === mat);
+    document.getElementById('bSound').classList.toggle('on', soundOn);
+    document.getElementById('bVib').classList.toggle('on', vibOn && canVibrate);
+    document.getElementById('note').textContent = canVibrate
+      ? '用一根手指按中间，或两根手指从两边捏。换三种手感各捏一会儿。'
+      : '这个浏览器不支持震动（iPhone 的网页都不支持）。可以先感受画面和声音；震动要用安卓手机，或等做成小游戏后才有。';
+  }
+  syncUI();
+
+  // ---------------------------------------------------------------- haptics
+  let lastBuzz = 0;
+  function buzz(ms) {
+    if (!vibOn || !canVibrate) return;
+    const now = performance.now();
+    if (now - lastBuzz < 45) return;
+    lastBuzz = now;
+    try { navigator.vibrate(ms); } catch { /* blocked */ }
+  }
+
+  // ---------------------------------------------------------------- sound: a soft rubbing noise that follows how fast the shape is changing
+  let ac = null, squishGain = null, squishFilter = null;
+  function audioStart() {
+    if (ac) { if (ac.state !== 'running') ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+    const len = ac.sampleRate * 2, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { last = last * 0.86 + (Math.random() * 2 - 1) * 0.14; d[i] = last * 3; }   // soft (low-passed) noise
+    const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+    squishFilter = ac.createBiquadFilter(); squishFilter.type = 'bandpass'; squishFilter.frequency.value = 500; squishFilter.Q.value = 1.2;
+    squishGain = ac.createGain(); squishGain.gain.value = 0;
+    src.connect(squishFilter).connect(squishGain).connect(ac.destination);
+    src.start();
+  }
+  function boing(depth) {
+    if (!ac || !soundOn) return;
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    const f0 = mat === 'water' ? 240 : 150;
+    o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f0 * 2.2, t + 0.07); o.frequency.exponentialRampToValueAtTime(f0 * 0.8, t + 0.3);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.16 * Math.min(1, depth + 0.3), t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.34);
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t + 0.36);
+  }
+
+  // ---------------------------------------------------------------- shape
+  const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  function computeTarget() {
+    const fr = R * 0.44, floor = R * 0.2;
+    press = 0;
+    for (let i = 0; i < N; i++) { target[i] = R; dented[i] = 0; }
+    for (const p of touches.values()) {
+      const dist = Math.hypot(p.x, p.y);
+      if (dist < R) press += 1 - smooth(R * 0.2, R * 0.9, dist);          // pressing down on top: it flattens and spreads
+      const w = smooth(R * 0.22, R * 0.7, dist);                            // pushing in from a side: it dents there
+      if (w <= 0) continue;
+      for (let i = 0; i < N; i++) {
+        const d = p.x * ux[i] + p.y * uy[i];
+        if (d <= 0) continue;
+        const h = Math.abs(p.x * uy[i] - p.y * ux[i]);
+        if (h >= fr) continue;
+        const near = Math.max(floor, d - Math.sqrt(fr * fr - h * h));
+        if (near < R) { const lim = R + (near - R) * w; if (lim < target[i]) { target[i] = lim; dented[i] = 1; } }
+      }
+    }
+    press = Math.min(1, press);
+    // keep the volume: what is pushed in comes out somewhere else
+    let area = 0, free = 0;
+    for (let i = 0; i < N; i++) { area += target[i] * target[i]; if (!dented[i]) free += target[i] * target[i]; }
+    const want = N * R * R * (1 + 0.32 * press);
+    if (free > 0) {
+      const s = Math.min(1.6, Math.sqrt(Math.max(0.2, (want - (area - free)) / free)));
+      for (let i = 0; i < N; i++) if (!dented[i]) target[i] *= s;
+    }
+    // round off the corners between pushed-in and pushed-out parts
+    for (let pass = 0; pass < 3; pass++) {
+      let prev = target[N - 1]; const first = target[0];
+      for (let i = 0; i < N; i++) { const cur = target[i], next = i === N - 1 ? first : target[i + 1]; target[i] = cur * 0.5 + (prev + next) * 0.25; prev = cur; }
+    }
+    squeeze = Math.min(1, press * 0.6 + Math.max(0, 1 - area / (N * R * R)) * 2.4);
+  }
+
+  function step(dt) {
+    const m = MAT[mat], held = touches.size > 0;
+    const k = held ? 520 : m.k, c = held ? 30 : m.c, kc = m.couple;
+    let sum = 0;
+    for (let s = 0; s < 3; s++) {
+      const h = dt / 3;
+      for (let i = 0; i < N; i++) {
+        const a = k * (target[i] - r[i]) - c * v[i] + kc * (r[(i + N - 1) % N] + r[(i + 1) % N] - 2 * r[i]) * 0.02;
+        v[i] += a * h;
+      }
+      for (let i = 0; i < N; i++) { r[i] += v[i] * h; if (r[i] < R * 0.12) { r[i] = R * 0.12; v[i] = 0; } }
+    }
+    for (let i = 0; i < N; i++) sum += Math.abs(v[i]);
+    rate = sum / N / R;                // how fast the shape is changing, in body radii per second
+  }
+
+  // ---------------------------------------------------------------- draw
+  function path() {
+    ctx.beginPath();
+    for (let i = 0; i <= N; i++) {
+      const a = i % N, b = (i + 1) % N;
+      const ax = cx + ux[a] * r[a], ay = cy + uy[a] * r[a], bx = cx + ux[b] * r[b], by = cy + uy[b] * r[b];
+      const mx = (ax + bx) / 2, my = (ay + by) / 2;
+      if (i === 0) ctx.moveTo(mx, my); else ctx.quadraticCurveTo(ax, ay, mx, my);
+    }
+    ctx.closePath();
+  }
+  function draw(t) {
+    const m = MAT[mat];
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#fbeee6'; ctx.fillRect(0, 0, W, H);
+    // table shadow, wider when it is squashed flat
+    let maxR = 0; for (let i = 0; i < N; i++) maxR = Math.max(maxR, r[i]);
+    ctx.fillStyle = 'rgba(120, 80, 70, 0.16)';
+    ctx.beginPath(); ctx.ellipse(cx, cy + R * 0.92, maxR * 1.02, R * 0.2, 0, 0, Math.PI * 2); ctx.fill();
+    // body
+    path();
+    const g = ctx.createRadialGradient(cx - R * 0.32, cy - R * 0.38, R * 0.08, cx, cy, R * 1.25);
+    g.addColorStop(0, m.body[0]); g.addColorStop(0.55, m.body[1]); g.addColorStop(1, m.body[2]);
+    ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = Math.max(3, R * 0.035); ctx.strokeStyle = m.line; ctx.lineJoin = 'round'; ctx.stroke();
+    // dimples where the fingers are
+    ctx.save(); path(); ctx.clip();
+    for (const p of touches.values()) {
+      const dg = ctx.createRadialGradient(cx + p.x, cy + p.y, 0, cx + p.x, cy + p.y, R * 0.5);
+      dg.addColorStop(0, 'rgba(90, 40, 60, 0.30)'); dg.addColorStop(0.6, 'rgba(90, 40, 60, 0.10)'); dg.addColorStop(1, 'rgba(90, 40, 60, 0)');
+      ctx.fillStyle = dg; ctx.fillRect(cx + p.x - R * 0.5, cy + p.y - R * 0.5, R, R);
+    }
+    // gloss
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.beginPath(); ctx.ellipse(cx - R * 0.36, cy - R * 0.46, R * 0.24, R * 0.11, -0.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    // face: eyes squeeze shut as it is squashed
+    const q = squeeze, fy = cy + R * 0.04, ex = R * 0.26 * (1 + press * 0.25), lw = Math.max(3, R * 0.04);
+    ctx.strokeStyle = '#4a3340'; ctx.fillStyle = '#4a3340'; ctx.lineWidth = lw; ctx.lineCap = 'round';
+    for (const s of [-1, 1]) {
+      const x = cx + s * ex;
+      if (q > 0.35) { ctx.beginPath(); ctx.moveTo(x - s * R * 0.06, fy - R * 0.06); ctx.lineTo(x + s * R * 0.05, fy); ctx.lineTo(x - s * R * 0.06, fy + R * 0.06); ctx.stroke(); }
+      else if ((t % 3600) > 3450) { ctx.beginPath(); ctx.moveTo(x - R * 0.06, fy); ctx.lineTo(x + R * 0.06, fy); ctx.stroke(); }
+      else { ctx.beginPath(); ctx.ellipse(x, fy, R * 0.055, R * 0.07 * (1 - q * 0.6), 0, 0, Math.PI * 2); ctx.fill(); }
+      ctx.fillStyle = 'rgba(255, 120, 140, 0.35)';
+      ctx.beginPath(); ctx.ellipse(cx + s * ex * 1.55, fy + R * 0.16, R * 0.1, R * 0.06, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#4a3340';
+    }
+    ctx.beginPath();
+    if (q > 0.35) ctx.ellipse(cx, fy + R * 0.2, R * 0.05, R * 0.05 + q * R * 0.04, 0, 0, Math.PI * 2);
+    else ctx.arc(cx, fy + R * 0.12, R * 0.07, Math.PI * 0.15, Math.PI * 0.85);
+    ctx.stroke();
+  }
+
+  // ---------------------------------------------------------------- loop
+  let statAcc = 0;
+  function frame(t) {
+    const dt = Math.min(0.033, (t - lastT) / 1000 || 0.016); lastT = t;
+    computeTarget();
+    step(dt);
+    const held = touches.size > 0;
+    if (held) { heldMs += dt * 1000; deepest = Math.max(deepest, squeeze); }
+    // feedback follows the motion of the body, so it is always tied to what the finger is doing
+    if (held && rate > 0.25) buzz(Math.round(Math.min(14, 4 + rate * 5)));
+    if (squishGain) {
+      const vol = soundOn ? Math.min(0.3, rate * 0.11) : 0;
+      squishGain.gain.setTargetAtTime(vol, ac.currentTime, 0.04);
+      squishFilter.frequency.setTargetAtTime((mat === 'water' ? 620 : mat === 'mix' ? 440 : 300) + squeeze * 260, ac.currentTime, 0.05);
+    }
+    draw(t);
+    statAcc += dt;
+    if (statAcc > 0.25) { statAcc = 0; document.getElementById('stats').textContent = `捏了 ${count} 次 · ${Math.floor(heldMs / 1000)} 秒`; }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  // test hook
+  window.__squishy = { get state() { return { mat, squeeze, rate, press, count, minR: Math.min(...r) / R, maxR: Math.max(...r) / R }; } };
+})();
+</script>
+</body>
+</html>
