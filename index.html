@@ -53,7 +53,7 @@
       kHold: 760, cHold: 13, kFree: 330, cFree: 5.5, couple: 26,
       finger: 0.52, floor: 0.1, spread: 0.46, bulgeMax: 1.75, plastic: 0, recover: 30,
       body: ['#ffffff', '#ffc9d6', '#f48ca6'], line: '#b8516e', gloss: 0.75, alpha: 0.9,
-      snd: { type: 'bandpass', f0: 950, fSq: 900, q: 5, gain: 0.16 }, vib: { down: 8, tick: 4, gap: 40, up: 16 }
+      snd: { type: 'bandpass', f0: 950, fSq: 900, q: 5, gain: 0.16 }, vib: { down: [5], tick: [3], gap: 34, up: [12, 45, 7, 40, 4] }
     },
     // 水泥感: some resistance, medium dent, a short soft settle, comes back in about a second
     mix: {
@@ -61,7 +61,7 @@
       kHold: 170, cHold: 23, kFree: 52, cFree: 11, couple: 12,
       finger: 0.44, floor: 0.2, spread: 0.3, bulgeMax: 1.45, plastic: 0.35, recover: 2.2,
       body: ['#f9fbff', '#c5d3f7', '#8fa5e6'], line: '#5568b0', gloss: 0.42, alpha: 1,
-      snd: { type: 'bandpass', f0: 420, fSq: 260, q: 1.6, gain: 0.2 }, vib: { down: 14, tick: 8, gap: 75, up: 12 }
+      snd: { type: 'bandpass', f0: 420, fSq: 260, q: 1.6, gain: 0.2 }, vib: { down: [14], tick: [9], gap: 85, up: [14] }
     },
     // 泥感: the finger sinks in slowly, the dent is narrow, it keeps the fingerprint and rises back over seconds
     mud: {
@@ -69,7 +69,7 @@
       kHold: 30, cHold: 13, kFree: 46, cFree: 14, couple: 5,
       finger: 0.36, floor: 0.3, spread: 0.14, bulgeMax: 1.2, plastic: 2.6, recover: 0.3,
       body: ['#f3f8e6', '#cfe3b0', '#a3c880'], line: '#5c8a3e', gloss: 0.1, alpha: 1,
-      snd: { type: 'lowpass', f0: 210, fSq: 90, q: 0.7, gain: 0.42 }, vib: { down: 26, tick: 16, gap: 130, up: 0 }
+      snd: { type: 'lowpass', f0: 210, fSq: 90, q: 0.7, gain: 0.42 }, vib: { down: [38], tick: [26], gap: 120, up: [34] }
     }
   };
   let mat = 'water', soundOn = true, vibOn = true;
@@ -116,29 +116,47 @@
   cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
   cv.addEventListener('contextmenu', e => e.preventDefault());
 
-  for (const b of document.querySelectorAll('button[data-m]')) b.addEventListener('click', () => { mat = b.dataset.m; prints.length = 0; audioStart(); syncUI(); buzz(8, true); });
+  for (const b of document.querySelectorAll('button[data-m]')) b.addEventListener('click', () => { mat = b.dataset.m; prints.length = 0; audioStart(); syncUI(); buzz(MAT[mat].vib.down, true); pressSound(); });
   document.getElementById('bSound').addEventListener('click', () => { soundOn = !soundOn; audioStart(); syncUI(); });
   document.getElementById('bVib').addEventListener('click', () => { vibOn = !vibOn; syncUI(); buzz(20, true); });
   const canVibrate = typeof navigator.vibrate === 'function';
+  let iosTick = null;
+  if (!canVibrate) {
+    const lab = document.createElement('label'), inp = document.createElement('input');
+    inp.type = 'checkbox'; inp.setAttribute('switch', '');
+    lab.appendChild(inp); lab.style.cssText = 'position:fixed;left:-200px;top:0;opacity:0;pointer-events:none';
+    document.body.appendChild(lab);
+    iosTick = () => { try { lab.click(); } catch { /* not supported */ } };
+  }
   function syncUI() {
     for (const b of document.querySelectorAll('button[data-m]')) b.classList.toggle('on', b.dataset.m === mat);
     document.getElementById('bSound').classList.toggle('on', soundOn);
-    document.getElementById('bVib').classList.toggle('on', vibOn && canVibrate);
+    document.getElementById('bVib').classList.toggle('on', vibOn);
     document.getElementById('feel').textContent = MAT[mat].feel;
     document.getElementById('note').textContent = canVibrate
       ? '一根手指按中间，或两根手指从两边捏。按住别急着松手，感受它怎么陷下去。'
-      : '这个浏览器不支持震动（iPhone 的网页都不支持），只能感受画面和声音。按住别急着松手，感受它怎么陷下去。';
+      : 'iPhone 的网页没有震动功能，这里用系统开关的触感来代替，可能很弱或感觉不到。按住别急着松手，感受它怎么陷下去。';
     applySound();
   }
 
   // ---------------------------------------------------------------- haptics
   let lastBuzz = 0;
+  // The web can only switch the motor on and off, so each material gets its own rhythm:
+  // how long each pulse is, how close together, and what happens on release.
   function buzz(ms, force) {
-    if (!vibOn || !canVibrate || !ms) return;
+    if (!vibOn || !ms) return;
     const now = performance.now();
     if (!force && now - lastBuzz < MAT[mat].vib.gap) return;
     lastBuzz = now;
-    try { navigator.vibrate(ms); } catch { /* blocked */ }
+    if (canVibrate) { try { navigator.vibrate(ms); } catch { /* blocked */ } return; }
+    if (!iosTick) return;
+    // one system tick per pulse; a long pulse becomes a quick double or triple tick so it feels heavier
+    let at = 0;
+    for (let i = 0; i < ms.length; i += 2) {
+      const n = ms[i] >= 30 ? 3 : ms[i] >= 12 ? 2 : 1;
+      for (let k = 0; k < n; k++) setTimeout(iosTick, at + k * 22);
+      at += ms[i] + (ms[i + 1] || 0);
+    }
   }
 
   // ---------------------------------------------------------------- sound
@@ -181,6 +199,15 @@
     g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     src.connect(f).connect(g).connect(ac.destination); src.start(t, Math.random()); src.stop(t + dur + 0.02);
   }
+  /** Noise whose colour slides from f0 to f1: a suck or a squelch. */
+  function sweep(f0, f1, dur, vol, q = 2) {
+    if (!ac || !soundOn) return;
+    const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(), t = ac.currentTime;
+    src.buffer = noiseBuf; f.type = 'bandpass'; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + dur * 0.25); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f).connect(g).connect(ac.destination); src.start(t, Math.random()); src.stop(t + dur + 0.02);
+  }
   function pressSound() {
     if (mat === 'water') blip(380, 900, 0.07, 0.14);                       // wet "bo"
     else if (mat === 'mix') { puff(520, 0.09, 0.22); blip(190, 150, 0.08, 0.08, 'triangle'); }   // rubbery "tup"
@@ -189,8 +216,8 @@
   function releaseSound(depth) {
     const k = Math.min(1, depth + 0.3);
     if (mat === 'water') { blip(260, 620, 0.08, 0.17 * k); blip(520, 300, 0.22, 0.09 * k, 'sine', 0.07); blip(700, 1300, 0.05, 0.07 * k, 'sine', 0.16); }   // boing + drip
-    else if (mat === 'mix') { blip(170, 250, 0.12, 0.1 * k, 'triangle'); puff(380, 0.14, 0.1 * k); }      // soft "fwup"
-    else puff(240, 0.5, 0.07 * k);                                           // mud just sighs
+    else if (mat === 'mix') { blip(170, 250, 0.12, 0.1 * k, 'triangle'); blip(330, 470, 0.06, 0.05 * k, 'triangle', 0.05); puff(380, 0.14, 0.1 * k); }   // rubber squeaks back into shape
+    else { sweep(420, 110, 0.55, 0.5 * k, 3); puff(150, 1.3, 0.1 * k); }    // mud: a deep suck as the finger pulls out, then a long settle
   }
   function bubbles(t) {
     // water only: little bubbles while it is being squeezed fast
@@ -333,7 +360,7 @@
     const held = touches.size > 0;
     if (held) { heldMs += dt * 1000; deepest = Math.max(deepest, squeeze); }
     // feedback follows the motion of the body, so it is always tied to what the finger is doing
-    if (held && rate > (mat === 'mud' ? 0.06 : 0.25)) buzz(m.vib.tick);
+    if (held && rate > (mat === 'mud' ? 0.05 : mat === 'mix' ? 0.18 : 0.3)) buzz(m.vib.tick);
     if (squishGain) {
       const s = m.snd;
       const vol = soundOn ? Math.min(0.5, rate * s.gain * (mat === 'mud' ? 3.2 : 1)) : 0;
