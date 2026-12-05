@@ -21,11 +21,22 @@
   #feel { font-size: 15px; font-weight: 700; text-align: center; }
   #stats { font-size: 14px; font-weight: 600; }
   #note { opacity: 0.75; text-align: center; max-width: 34em; line-height: 1.5; }
+  [hidden] { display: none !important; }
+  #mold { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; }
+  #acc { position: relative; width: min(78vw, 320px); height: 14px; border: 2px solid #5a4a52; border-radius: 999px; background: #fff8f2; margin-top: 12px; }
+  #accFill { height: 100%; width: 0; border-radius: 999px; background: #a3c880; }
+  #acc i { position: absolute; top: -17px; transform: translateX(-50%); font-style: normal; font-size: 14px; color: #c9b9a8; }
+  #acc i.got { color: #f2a900; }
+  #acc b { position: absolute; top: 0; bottom: 0; width: 2px; background: #5a4a52; opacity: 0.45; }
+  #moldBtns { display: flex; gap: 10px; }
+  #bSet { background: #ffd166; padding: 9px 26px; font-size: 16px; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div class="bar top">
+  <button id="bMode">压模闯关</button>
+  <span class="sep"></span>
   <button data-m="water">水感</button>
   <button data-m="mix">水泥感</button>
   <button data-m="mud">泥感</button>
@@ -37,6 +48,10 @@
   <div id="feel"></div>
   <div id="stats">捏了 0 次 · 0 秒</div>
   <div id="note"></div>
+  <div id="mold" hidden>
+    <div id="acc"><div id="accFill"></div></div>
+    <div id="moldBtns"><button id="bSet">定型</button><button id="bRetry">重来</button><button id="bNext">下一关</button></div>
+  </div>
 </div>
 <script>
 (() => {
@@ -82,6 +97,69 @@
   let squeeze = 0, rate = 0, press = 0;
   let count = 0, heldMs = 0, deepest = 0, lastT = 0;
 
+  // ---------------------------------------------------------------- 压模: press the mud into a target shape
+  // The mud keeps growing back, so there is no clock: the rebound is the pressure. Every target is built from
+  // the same finger-dent maths as the live body, so every target can really be reached.
+  const STARS = [0.55, 0.72, 0.85];
+  const LEVELS = [
+    { name: '咬一口', tip: '按住虚线凹进去的地方，等泥陷到虚线，再点「定型」。', dents: [{ a: 0, d: 0.78, k: 0.8 }] },
+    { name: '花生', tip: '两根手指从两边一起捏；一根手指就左右轮流按。', dents: [{ a: 0, d: 0.78, k: 0.75 }, { a: 180, d: 0.78, k: 0.75 }] },
+    { name: '小牙齿', tip: '上面按深，下面两侧按浅。它会长回来，先按的地方要回头补。', dents: [{ a: -90, d: 0.72, k: 0.85 }, { a: 38, d: 0.86, k: 0.55 }, { a: 142, d: 0.86, k: 0.55 }] },
+    { name: '三叶草', tip: '三个凹口。按得太深也会扣分，看准虚线。', dents: [{ a: -30, d: 0.8, k: 0.7 }, { a: 90, d: 0.8, k: 0.7 }, { a: 210, d: 0.8, k: 0.7 }] },
+    { name: '四叶草', tip: '四个凹口，手要快，转着圈补。', dents: [{ a: 45, d: 0.82, k: 0.65 }, { a: 135, d: 0.82, k: 0.65 }, { a: 225, d: 0.82, k: 0.65 }, { a: 315, d: 0.82, k: 0.65 }] },
+    { name: '星星', tip: '五个凹口。趁它还没长回来，定型！', dents: [0, 1, 2, 3, 4].map(i => ({ a: -54 + i * 72, d: 0.84, k: 0.6 })) }
+  ];
+  let mode = 'free', level = 0, frozen = false, acc = 0, liveStars = 0, result = -1, freeMat = 'water';
+  const Tn = new Float32Array(N).fill(1);      // target outline, in body radii
+  let Tbase = 1;
+  function shapeFor(dents) {
+    const m = MAT.mud, out = new Float32Array(N).fill(1), hit = new Uint8Array(N);
+    for (const q of dents) {
+      const px = Math.cos(q.a * Math.PI / 180) * q.d, py = Math.sin(q.a * Math.PI / 180) * q.d;
+      const w = smooth(0.22, 0.7, q.d) * q.k;
+      for (let i = 0; i < N; i++) {
+        const d = px * ux[i] + py * uy[i];
+        if (d <= 0) continue;
+        const h = Math.abs(px * uy[i] - py * ux[i]);
+        if (h >= m.finger) continue;
+        const near = Math.max(m.floor, d - Math.sqrt(m.finger * m.finger - h * h));
+        if (near < 1) { const lim = 1 + (near - 1) * w; if (lim < out[i]) { out[i] = lim; hit[i] = 1; } }
+      }
+    }
+    let area = 0, free = 0;
+    for (let i = 0; i < N; i++) { area += out[i] * out[i]; if (!hit[i]) free += out[i] * out[i]; }
+    const want = N - (N - area) * (1 - Math.min(1, m.spread * 2.2));
+    if (free > 0) { const s = Math.min(m.bulgeMax, Math.sqrt(Math.max(0.2, (want - (area - free)) / free))); for (let i = 0; i < N; i++) if (!hit[i]) out[i] *= s; }
+    for (let pass = 0; pass < 3; pass++) {
+      let prev = out[N - 1]; const first = out[0];
+      for (let i = 0; i < N; i++) { const cur = out[i], next = i === N - 1 ? first : out[i + 1]; out[i] = cur * 0.5 + (prev + next) * 0.25; prev = cur; }
+    }
+    return out;
+  }
+  function roundUp() { for (let i = 0; i < N; i++) { r[i] = R; rest[i] = R; v[i] = 0; } prints.length = 0; touches.clear(); deepest = 0; squeeze = 0; }
+  function loadLevel(n) {
+    level = n; frozen = false; result = -1; liveStars = 0; acc = 0;
+    Tn.set(shapeFor(LEVELS[n].dents));
+    Tbase = 0; for (let i = 0; i < N; i++) Tbase += Math.abs(1 - Tn[i]);
+    roundUp(); syncUI();
+  }
+  function measure() {
+    let err = 0;
+    for (let i = 0; i < N; i++) err += Math.abs(r[i] / R - Tn[i]);
+    acc = Math.max(0, 1 - err / Tbase);
+    return acc;
+  }
+  const starsFor = a => (a >= STARS[2] ? 3 : a >= STARS[1] ? 2 : a >= STARS[0] ? 1 : 0);
+  function setShape() {
+    if (mode !== 'mold' || frozen) return;
+    audioStart();
+    frozen = true; touches.clear(); result = starsFor(measure());
+    for (let i = 0; i < N; i++) v[i] = 0;
+    if (result === 0) { puff(140, 0.3, 0.4); buzz([60], true); }
+    else { for (let k = 0; k < result; k++) blip(520 + k * 180, 780 + k * 240, 0.14, 0.16, 'triangle', k * 0.16); buzz([18, 70, 18, 70, 18].slice(0, result * 2 - 1), true); }
+    syncUI();
+  }
+
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     W = innerWidth; H = innerHeight;
@@ -96,6 +174,7 @@
   // ---------------------------------------------------------------- input
   const pos = e => ({ x: e.clientX - cx, y: e.clientY - cy });
   cv.addEventListener('pointerdown', e => {
+    if (frozen) return;
     try { cv.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
     const p = pos(e);
     touches.set(e.pointerId, p);
@@ -119,6 +198,14 @@
   cv.addEventListener('contextmenu', e => e.preventDefault());
 
   for (const b of document.querySelectorAll('button[data-m]')) b.addEventListener('click', () => { mat = b.dataset.m; prints.length = 0; audioStart(); syncUI(); buzz(MAT[mat].vib.down, true); pressSound(); });
+  document.getElementById('bMode').addEventListener('click', () => {
+    audioStart();
+    if (mode === 'free') { mode = 'mold'; freeMat = mat; mat = 'mud'; loadLevel(level); }
+    else { mode = 'free'; frozen = false; mat = freeMat; roundUp(); syncUI(); }
+  });
+  document.getElementById('bSet').addEventListener('click', setShape);
+  document.getElementById('bRetry').addEventListener('click', () => { audioStart(); loadLevel(level); });
+  document.getElementById('bNext').addEventListener('click', () => { audioStart(); loadLevel((level + 1) % LEVELS.length); });
   document.getElementById('bSound').addEventListener('click', () => { soundOn = !soundOn; audioStart(); syncUI(); });
   document.getElementById('bVib').addEventListener('click', () => { vibOn = !vibOn; syncUI(); buzz(20, true); });
   const canVibrate = typeof navigator.vibrate === 'function';
@@ -144,11 +231,41 @@
     for (const b of document.querySelectorAll('button[data-m]')) b.classList.toggle('on', b.dataset.m === mat);
     document.getElementById('bSound').classList.toggle('on', soundOn);
     document.getElementById('bVib').classList.toggle('on', vibOn);
+    const mold = mode === 'mold';
+    for (const b of document.querySelectorAll('button[data-m]')) b.hidden = mold;
+    const bm = document.getElementById('bMode'); bm.classList.toggle('on', mold); bm.textContent = mold ? '回到自由捏' : '压模闯关';
+    document.getElementById('mold').hidden = !mold;
+    applySound();
+    if (mold) {
+      const L = LEVELS[level];
+      document.getElementById('feel').textContent = `第 ${level + 1} / ${LEVELS.length} 关 · ${L.name}`;
+      document.getElementById('note').textContent = !frozen ? L.tip
+        : result === 0 ? '还没到一颗星。按到虚线的位置再定型，点「重来」再试。'
+        : result === 3 ? (level === LEVELS.length - 1 ? '三颗星，六关都压完了！' : '三颗星，严丝合缝！')
+        : '过关。想要三颗星就点「重来」，让每个凹口都贴住虚线。';
+      document.getElementById('bSet').hidden = frozen;
+      document.getElementById('bRetry').hidden = !frozen;
+      document.getElementById('bNext').hidden = !frozen || result < 1;
+      document.getElementById('bNext').textContent = level === LEVELS.length - 1 ? '回到第一关' : '下一关';
+      showAcc();
+      return;
+    }
     document.getElementById('feel').textContent = MAT[mat].feel;
     document.getElementById('note').textContent = canVibrate
       ? '一根手指按中间，或两根手指从两边捏。按住别急着松手，感受它怎么陷下去。'
       : 'iPhone 的网页没有震动功能，这里用系统开关的触感代替：请用 Safari 打开，并在「设置 › 声音与触感」里打开「系统触感反馈」。';
-    applySound();
+  }
+  const accEl = document.getElementById('acc'), accFill = document.getElementById('accFill'), starEls = [];
+  for (const s of STARS) {
+    const tick = document.createElement('b'); tick.style.left = `${s * 100}%`; accEl.appendChild(tick);
+    const st = document.createElement('i'); st.textContent = '★'; st.style.left = `${s * 100}%`; accEl.appendChild(st); starEls.push(st);
+  }
+  function showAcc() {
+    const n = frozen ? result : starsFor(acc);
+    accFill.style.width = `${Math.min(100, acc * 100)}%`;
+    accFill.style.background = n >= 3 ? '#ffd166' : n >= 1 ? '#a3c880' : '#d8cfc4';
+    starEls.forEach((el, i) => el.classList.toggle('got', i < n));
+    document.getElementById('stats').textContent = frozen ? `${'★'.repeat(n)}${'☆'.repeat(3 - n)}  吻合 ${Math.round(acc * 100)}%` : `吻合 ${Math.round(acc * 100)}%`;
   }
 
   // ---------------------------------------------------------------- haptics
@@ -250,7 +367,8 @@
     press = 0;
     if (touches.size === 0) { for (let i = 0; i < N; i++) target[i] = rest[i]; squeeze *= 0.9; return; }
     const fr = R * m.finger, floor = R * m.floor;
-    for (let i = 0; i < N; i++) { target[i] = R; dented[i] = 0; }
+    const keep = m.plastic > 1;           // mud: dents made earlier stay while another spot is pressed
+    for (let i = 0; i < N; i++) { target[i] = keep ? Math.min(rest[i], R) : R; dented[i] = 0; }
     for (const p of touches.values()) {
       const dist = Math.hypot(p.x, p.y);
       if (dist < R) press += 1 - smooth(R * 0.2, R * 0.9, dist);          // pressing down on top: it flattens and spreads
@@ -288,7 +406,7 @@
     const k = held ? m.kHold : m.kFree, c = held ? m.cHold : m.cFree, kc = m.couple;
     // memory of the shape: mud keeps what the finger did and only slowly forgets it
     for (let i = 0; i < N; i++) {
-      if (held) rest[i] += (r[i] - rest[i]) * Math.min(1, m.plastic * dt);
+      if (held && (m.plastic <= 1 || r[i] < rest[i] || r[i] > R)) rest[i] += (r[i] - rest[i]) * Math.min(1, m.plastic * dt);
       else rest[i] += (R - rest[i]) * Math.min(1, m.recover * dt);
     }
     for (const p of prints) p.a -= dt * m.recover * 0.9;
@@ -348,6 +466,29 @@
       ctx.beginPath(); ctx.arc(cx, cy, R * 0.8, Math.PI * 0.15, Math.PI * 0.45); ctx.stroke();
     }
     ctx.restore();
+    if (mode === 'mold') {
+      // the mould: dashed outline to press the mud into
+      const n = frozen ? result : starsFor(acc);
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i <= N; i++) {
+        const a = i % N, b = (i + 1) % N;
+        const ax = cx + ux[a] * Tn[a] * R, ay = cy + uy[a] * Tn[a] * R, bx = cx + ux[b] * Tn[b] * R, by = cy + uy[b] * Tn[b] * R;
+        if (i === 0) ctx.moveTo((ax + bx) / 2, (ay + by) / 2); else ctx.quadraticCurveTo(ax, ay, (ax + bx) / 2, (ay + by) / 2);
+      }
+      ctx.closePath();
+      ctx.setLineDash([R * 0.07, R * 0.06]); ctx.lineDashOffset = frozen ? 0 : -t / 60;
+      ctx.lineWidth = Math.max(3, R * 0.03); ctx.strokeStyle = n >= 3 ? '#e09a00' : n >= 1 ? '#3f7a2a' : 'rgba(74, 51, 64, 0.75)';
+      ctx.stroke();
+      ctx.restore();
+      if (!frozen && level === 0 && touches.size === 0 && acc < 0.2) {
+        // first level only: show where the finger goes
+        const q = LEVELS[0].dents[0], px = cx + Math.cos(q.a * Math.PI / 180) * q.d * R, py = cy + Math.sin(q.a * Math.PI / 180) * q.d * R;
+        const pulse = 0.5 + 0.5 * Math.sin(t / 260);
+        ctx.fillStyle = `rgba(255, 183, 197, ${0.35 + pulse * 0.3})`; ctx.strokeStyle = '#5a4a52'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(px, py, R * (0.2 + pulse * 0.04), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+    }
     // face: eyes squeeze shut as it is squashed
     const q = squeeze, fy = cy + R * 0.04, ex = R * 0.26 * (1 + press * 0.25), lw = Math.max(3, R * 0.04);
     ctx.strokeStyle = '#4a3340'; ctx.fillStyle = '#4a3340'; ctx.lineWidth = lw; ctx.lineCap = 'round';
@@ -371,8 +512,14 @@
   function frame(t) {
     const dt = Math.min(0.033, (t - lastT) / 1000 || 0.016); lastT = t;
     const m = MAT[mat];
-    computeTarget();
-    step(dt);
+    if (frozen) { rate = 0; squeeze *= 0.9; }
+    else { computeTarget(); step(dt); }
+    if (mode === 'mold' && !frozen) {
+      const n = starsFor(measure());
+      if (n > liveStars) { blip(500 + n * 160, 700 + n * 220, 0.09, 0.1, 'triangle'); buzz([10], true); }
+      liveStars = n;
+      showAcc();
+    }
     if (iosTick) pumpTicks(performance.now());
     const held = touches.size > 0;
     if (held) { heldMs += dt * 1000; deepest = Math.max(deepest, squeeze); }
@@ -387,13 +534,14 @@
     }
     draw(t);
     statAcc += dt;
-    if (statAcc > 0.25) { statAcc = 0; document.getElementById('stats').textContent = `捏了 ${count} 次 · ${Math.floor(heldMs / 1000)} 秒`; }
+    if (statAcc > 0.25) { statAcc = 0; if (mode === 'free') document.getElementById('stats').textContent = `捏了 ${count} 次 · ${Math.floor(heldMs / 1000)} 秒`; }
     requestAnimationFrame(frame);
   }
   syncUI();
   requestAnimationFrame(frame);
   // test hook
-  window.__squishy = { get state() { return { mat, squeeze, rate, press, count, minR: Math.min(...r) / R, maxR: Math.max(...r) / R }; } };
+  window.__squishy = { setShape, loadLevel, get geo() { return { cx, cy, R }; }, get mold() { return { mode, level, acc, frozen, result, Tmin: Math.min(...Tn) }; }, LEVELS,
+    get state() { return { mat, squeeze, rate, press, count, minR: Math.min(...r) / R, maxR: Math.max(...r) / R }; } };
 })();
 </script>
 </body>
